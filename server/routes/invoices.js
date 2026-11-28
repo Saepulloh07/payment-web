@@ -1,0 +1,162 @@
+import { Router } from "express";
+import { z } from "zod";
+import { requireAuth } from "../auth.js";
+import {
+  addNotification,
+  getDb,
+  getUserById,
+  saveDb,
+} from "../store.js";
+import {
+  HttpError,
+  asyncHandler,
+  formatIdr,
+  nowIso,
+  uid,
+  validate,
+} from "../utils.js";
+
+const router = Router();
+router.use(requireAuth);
+
+const invoiceSchema = z.object({
+  clientName: z.string().trim().min(2, "Nama klien minimal 2 karakter.").max(100),
+  clientEmail: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .email("Email klien tidak valid.")
+    .optional()
+    .or(z.literal("")),
+  description: z.string().trim().min(3, "Deskripsi minimal 3 karakter.").max(200),
+  amount: z.coerce
+    .number()
+    .int()
+    .min(10_000, "Nominal minimal Rp 10.000.")
+    .max(1_000_000_000, "Nominal terlalu besar."),
+  dueDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Tanggal jatuh tempo tidak valid."),
+});
+
+router.get(
+  "/",
+  asyncHandler(async (req, res) => {
+    const invoices = getDb()
+      .invoices.filter((invoice) => invoice.userId === req.userId)
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    const outstanding = invoices
+      .filter((invoice) => ["menunggu", "jatuh tempo"].includes(invoice.status))
+      .reduce((total, invoice) => total + invoice.amount, 0);
+    const paid = invoices
+      .filter((invoice) => invoice.status === "lunas")
+      .reduce((total, invoice) => total + invoice.amount, 0);
+
+    res.json({
+      items: invoices,
+      summary: {
+        outstanding,
+        paid,
+        total: invoices.length,
+        unpaidCount: invoices.filter((invoice) =>
+          ["menunggu", "jatuh tempo"].includes(invoice.status),
+        ).length,
+      },
+    });
+  }),
+);
+
+router.post(
+  "/",
+  asyncHandler(async (req, res) => {
+    const payload = validate(invoiceSchema, req.body);
+    const db = getDb();
+    const year = new Date().getFullYear();
+    const numbers = db.invoices
+      .filter((invoice) => invoice.userId === req.userId)
+      .map((invoice) => Number(invoice.code.split("-").at(-1)))
+      .filter((value) => Number.isFinite(value));
+    const next = (numbers.length ? Math.max(...numbers) : 142) + 1;
+    const invoice = {
+      id: uid("inv"),
+      userId: req.userId,
+      code: `INV-${year}-${String(next).padStart(4, "0")}`,
+      clientName: payload.clientName,
+      clientEmail: payload.clientEmail || "",
+      description: payload.description,
+      amount: payload.amount,
+      status: "menunggu",
+      dueDate: payload.dueDate,
+      createdAt: nowIso(),
+    };
+    db.invoices.unshift(invoice);
+    addNotification(req.userId, {
+      title: "Invoice dibuat",
+      body: `${invoice.code} untuk ${invoice.clientName} senilai ${formatIdr(invoice.amount)}.`,
+      type: "success",
+      href: "/app/invoice",
+    });
+    saveDb(db);
+    res.status(201).json(invoice);
+  }),
+);
+
+router.get(
+  "/:id",
+  asyncHandler(async (req, res) => {
+    const invoice = getDb().invoices.find(
+      (item) => item.id === req.params.id && item.userId === req.userId,
+    );
+    if (!invoice) throw new HttpError(404, "Invoice tidak ditemukan.");
+    res.json(invoice);
+  }),
+);
+
+router.post(
+  "/:id/remind",
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const invoice = db.invoices.find(
+      (item) => item.id === req.params.id && item.userId === req.userId,
+    );
+    if (!invoice) throw new HttpError(404, "Invoice tidak ditemukan.");
+    if (invoice.status === "lunas") {
+      throw new HttpError(409, "Invoice sudah dibayar.");
+    }
+    invoice.lastReminderAt = nowIso();
+    addNotification(req.userId, {
+      title: "Pengingat invoice dikirim",
+      body: `Pengingat untuk ${invoice.code} telah disiapkan untuk ${invoice.clientName}.`,
+      type: "info",
+      href: "/app/invoice",
+    });
+    saveDb(db);
+    res.json({ ok: true, invoice });
+  }),
+);
+
+router.post(
+  "/:id/cancel",
+  asyncHandler(async (req, res) => {
+    const db = getDb();
+    const invoice = db.invoices.find(
+      (item) => item.id === req.params.id && item.userId === req.userId,
+    );
+    if (!invoice) throw new HttpError(404, "Invoice tidak ditemukan.");
+    if (invoice.status === "lunas") {
+      throw new HttpError(409, "Invoice yang sudah dibayar tidak dapat dibatalkan.");
+    }
+    invoice.status = "dibatalkan";
+    saveDb(db);
+    res.json({ ok: true, invoice });
+  }),
+);
+
+export function findInvoiceByCode(code) {
+  return getDb().invoices.find(
+    (invoice) => invoice.code.toLowerCase() === code.toLowerCase(),
+  );
+}
+
+export { getUserById };
+export default router;
