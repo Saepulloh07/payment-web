@@ -1,16 +1,12 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useParams } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   ArrowRight,
-  Banknote,
   CheckCircle2,
-  CreditCard,
   LockKeyhole,
-  QrCode,
   ReceiptText,
   ShieldCheck,
-  Smartphone,
   type LucideIcon,
 } from "lucide-react";
 import { Logo } from "../components/Logo";
@@ -52,11 +48,11 @@ export function InvoicePublic() {
   const { code = "" } = useParams();
   usePageMeta(`Invoice ${code} — Sagara`);
   const toast = useToast();
-  const queryClient = useQueryClient();
   const [payerName, setPayerName] = useState("");
   const [payerEmail, setPayerEmail] = useState("");
   const [method, setMethod] = useState<(typeof METHODS)[number]["value"]>("midtrans");
   const [paid, setPaid] = useState<PaidResult | null>(null);
+  const [awaitingPayment, setAwaitingPayment] = useState(false);
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["public-invoice", code],
@@ -64,6 +60,35 @@ export function InvoicePublic() {
   });
 
   const invoice = data?.invoice;
+
+  /**
+   * Rekonsiliasi status langsung ke Midtrans, lalu ambil ulang data invoice.
+   * Dipakai sebagai jaring pengaman bila webhook belum/tidak sampai ke server
+   * (mis. saat development lokal).
+   */
+  const syncMidtransStatus = async () => {
+    try {
+      await api.public.invoiceMidtransStatus(code);
+    } catch {
+      // Abaikan: tetap coba refetch data lokal di bawah.
+    }
+    await refetch();
+  };
+
+  // Saat pembayaran sedang diproses, cek status berkala sampai lunas.
+  useEffect(() => {
+    if (!awaitingPayment || invoice?.status === "lunas") return;
+    const timer = window.setInterval(() => {
+      void syncMidtransStatus();
+    }, 8000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [awaitingPayment, invoice?.status, code]);
+
+  // Hentikan polling begitu invoice sudah lunas.
+  useEffect(() => {
+    if (invoice?.status === "lunas") setAwaitingPayment(false);
+  }, [invoice?.status]);
 
   const paySnap = useMutation({
     mutationFn: () =>
@@ -82,21 +107,20 @@ export function InvoicePublic() {
         {
           onSuccess: async () => {
             toast.success("Pembayaran berhasil!", "Memperbarui status invoice...");
-            await queryClient.invalidateQueries({ queryKey: ["public-invoice", code] });
-            refetch();
+            setAwaitingPayment(true);
+            await syncMidtransStatus();
           },
           onPending: async () => {
-            toast.info("Pembayaran menunggu verifikasi", "Cek status pembayaran berkala.");
-            await queryClient.invalidateQueries({ queryKey: ["public-invoice", code] });
-            refetch();
+            toast.info("Pembayaran menunggu verifikasi", "Status akan diperbarui otomatis.");
+            setAwaitingPayment(true);
+            await syncMidtransStatus();
           },
           onError: () => {
+            setAwaitingPayment(false);
             toast.error("Pembayaran dibatalkan atau gagal", "Silakan coba lagi.");
           },
-          onClose: () => {
-            api.public.invoiceMidtransStatus(code).then(() => {
-              refetch();
-            }).catch(() => { });
+          onClose: async () => {
+            await syncMidtransStatus();
           },
         },
         {
