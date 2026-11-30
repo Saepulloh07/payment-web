@@ -176,6 +176,15 @@ router.post(
       transaction_time: transactionTime,
     } = body;
 
+    // Notifikasi uji dari dashboard Midtrans memakai order_id berawalan
+    // "payment_notif_test_" dan signature dummy. Cukup di-acknowledge agar
+    // tombol "Test notification URL" berhasil, tanpa mengubah data transaksi.
+    if (typeof orderId === "string" && orderId.startsWith("payment_notif_test_")) {
+      console.log(`[midtrans-webhook] Notifikasi test diterima: ${orderId}`);
+      res.json({ ok: true, test: true, message: "Test notification received." });
+      return;
+    }
+
     if (!orderId || !statusCode || !grossAmount) {
       throw new HttpError(400, "Payload notifikasi Midtrans tidak lengkap.");
     }
